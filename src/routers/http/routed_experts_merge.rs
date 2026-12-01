@@ -90,6 +90,44 @@ pub fn prefill_has_routed_experts(prefill_json: &Value) -> bool {
     prefill_choice_routed_experts(prefill_json).is_some()
 }
 
+/// The row the decode request's routed experts start at: where the prefill rows end
+/// (`start + rows`). This is vLLM's P/D convention for routed experts
+/// (vllm-project/vllm#62056): the prefill instance returns rows `[start, R)`, where `R` stops
+/// short of the prompt by the KV connector's prefill backoff, and the decode request asks for
+/// rows from `R` on, so the decode instance can use the transferred KV instead of recomputing the
+/// prompt. `None` when the prefill response carries no routed experts.
+pub fn prefill_routed_experts_end(prefill_json: &Value) -> Result<Option<usize>, String> {
+    let Some(value) = prefill_choice_routed_experts(prefill_json) else {
+        return Ok(None);
+    };
+    let name = "prefill routed_experts";
+    let payload = value
+        .as_object()
+        .ok_or_else(|| format!("{name} must be an object with base64 data and shape"))?;
+    let start = payload
+        .get("start")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{name} start must be a non-negative integer"))?;
+    let start =
+        usize::try_from(start).map_err(|error| format!("{name} start parse failed: {error}"))?;
+    let (seq_len, _, _) = parse_shape(payload.get("shape"), name)?;
+    start
+        .checked_add(seq_len)
+        .map(Some)
+        .ok_or_else(|| "routed_experts row range overflows usize".to_string())
+}
+
+/// Set `sampling_params.routed_experts_prompt_start` of a generate request (no-op for requests
+/// without `sampling_params`).
+pub fn set_routed_experts_prompt_start(request: &mut Value, start: usize) {
+    if let Some(sampling_params) = request
+        .get_mut("sampling_params")
+        .and_then(Value::as_object_mut)
+    {
+        sampling_params.insert("routed_experts_prompt_start".to_string(), json!(start));
+    }
+}
+
 pub fn merge_routed_experts_in_json(
     prefill_json: &Value,
     decode_json: &mut Value,
@@ -116,7 +154,9 @@ pub fn merge_routed_experts_in_json(
             .filter(|value| !value.is_null())
             .ok_or_else(|| "decode choice routed_experts is missing".to_string())?;
         let decode = decode_routed_experts_value(routed_experts, "decode routed_experts")?;
-        // Decode rows start at the decode's first forward; drop the ones prefill already covers.
+        // The decode request asks for rows from where the prefill rows end, so the two parts
+        // line up. A decode engine that returns rows from an earlier position (older engines
+        // ignore that request field) overlaps the prefill rows: drop the overlap.
         let completion = decode.suffix_rows(prompt.end()?.saturating_sub(decode.start))?;
         let merged = prompt.concat_rows(&completion)?;
         choice["routed_experts"] = encode_routed_experts_payload(&merged);
@@ -265,6 +305,75 @@ mod tests {
         );
         assert_eq!((merged.start, merged.seq_len), (0, 3));
         assert_eq!(merged.data, vec![10, 0, 11, 0, 20, 0, 21, 0, 0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn merge_concatenates_decode_rows_starting_where_prefill_rows_end() {
+        // vLLM's P/D convention: the decode request asks for rows from the prefill rows' end.
+        let merged = merge(
+            payload(5, 2, "uint8", &[10, 11, 20, 21]),
+            payload(7, 2, "uint8", &[30, 31, 40, 41]),
+        );
+        assert_eq!((merged.start, merged.seq_len), (5, 4));
+        assert_eq!(merged.data, vec![10, 11, 20, 21, 30, 31, 40, 41]);
+    }
+
+    #[test]
+    fn merge_rejects_a_gap_between_prefill_and_decode_rows() {
+        let prefill =
+            json!({"choices": [{"routed_experts": payload(5, 2, "uint8", &[1, 2, 3, 4])}]});
+        let mut decode = json!({"choices": [{"routed_experts": payload(8, 1, "uint8", &[5, 6])}]});
+        let error = merge_routed_experts_in_json(&prefill, &mut decode).unwrap_err();
+        assert!(
+            error.contains("decode routed_experts start at row 8"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn prefill_routed_experts_end_is_start_plus_rows() {
+        let prefill =
+            json!({"choices": [{"routed_experts": payload(5, 2, "uint8", &[1, 2, 3, 4])}]});
+        assert_eq!(prefill_routed_experts_end(&prefill), Ok(Some(7)));
+        // The end needs only start and shape, not the rows.
+        let rows_unread = json!({"choices": [{"routed_experts":
+            {"data": "not base64", "shape": [3, 1, 2], "start": 4, "dtype": "uint8"}}]});
+        assert_eq!(prefill_routed_experts_end(&rows_unread), Ok(Some(7)));
+        assert_eq!(
+            prefill_routed_experts_end(&json!({"choices": [{}]})),
+            Ok(None)
+        );
+        assert_eq!(
+            prefill_routed_experts_end(&json!({"choices": [{"routed_experts": null}]})),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn prefill_routed_experts_end_rejects_bad_metadata() {
+        let cases = [
+            json!({"choices": [{"routed_experts": {"shape": [1, 1, 2], "dtype": "uint8"}}]}),
+            json!({"choices": [{"routed_experts": {"shape": [1, 2], "start": 0, "dtype": "uint8"}}]}),
+            json!({"choices": [{"routed_experts":
+                {"shape": [1, 1, 2], "start": u64::MAX, "dtype": "uint8"}}]}),
+            json!({"choices": [{"routed_experts": "rows"}]}),
+        ];
+        for prefill in cases {
+            assert!(prefill_routed_experts_end(&prefill).is_err(), "{prefill}");
+        }
+    }
+
+    #[test]
+    fn set_routed_experts_prompt_start_sets_the_generate_sampling_param() {
+        let mut request = json!({"token_ids": [1, 2, 3],
+            "sampling_params": {"max_tokens": 8, "routed_experts_prompt_start": 1}});
+        set_routed_experts_prompt_start(&mut request, 7);
+        assert_eq!(request["sampling_params"]["routed_experts_prompt_start"], 7);
+        assert_eq!(request["sampling_params"]["max_tokens"], 8);
+
+        let mut chat = json!({"messages": []});
+        set_routed_experts_prompt_start(&mut chat, 7);
+        assert_eq!(chat, json!({"messages": []}));
     }
 
     #[test]
