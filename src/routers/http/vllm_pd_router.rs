@@ -732,6 +732,26 @@ impl VllmPDRouter {
         }
     }
 
+    /// vLLM's P/D convention for routed experts (vllm-project/vllm#62056): the decode request
+    /// asks for rows from where the prefill rows end, so the decode instance uses the
+    /// transferred KV for the prompt instead of recomputing it to produce rows the prefill
+    /// already returned.
+    fn start_decode_routed_experts_at_prefill_end(
+        prefill_response_json: &Value,
+        decode_request: &mut Value,
+    ) {
+        match routed_experts_merge::prefill_routed_experts_end(prefill_response_json) {
+            Ok(Some(end)) => {
+                routed_experts_merge::set_routed_experts_prompt_start(decode_request, end)
+            }
+            Ok(None) => {}
+            // The merge rejects the same payload and fails the turn.
+            Err(e) => {
+                warn!("Prefill routed_experts unreadable, decode keeps the client's start: {e}")
+            }
+        }
+    }
+
     fn merge_routed_experts_for_pd(
         prefill_response_json: &Value,
         decode_json: &mut Value,
@@ -1390,6 +1410,11 @@ impl VllmPDRouter {
                 self.kv_connector
             );
         }
+        // Concurrent dispatch sends decode before the prefill rows are known: it keeps the
+        // client's start, and the merge drops the rows that overlap the prefill rows.
+        if let Some(prefill_json) = prefill_response_json.as_ref() {
+            Self::start_decode_routed_experts_at_prefill_end(prefill_json, &mut decode_request);
+        }
 
         let decode_request_str = serde_json::to_string(&decode_request)
             .map_err(|e| format!("Failed to serialize decode request: {}", e))?;
@@ -1911,6 +1936,10 @@ impl VllmPDRouter {
                 );
             }
         }
+        Self::start_decode_routed_experts_at_prefill_end(
+            &prefill_response_json,
+            &mut decode_request,
+        );
 
         // Use endpoint_url() to get the base URL without @rank suffix,
         // avoiding IPv6+DP URL corruption (same fix as Router and PdRouterBase)
@@ -3413,6 +3442,28 @@ mod tests {
     }
 
     // --- Generate API endpoint tests (inference/v1/generate) ---
+
+    #[test]
+    fn test_decode_routed_experts_start_at_prefill_rows_end() {
+        let prefill = json!({"choices": [{"token_ids": [9], "routed_experts":
+            {"data": "AAAAAAAA", "shape": [2, 2, 2], "start": 40, "dtype": "uint8"}}]});
+        let mut decode = json!({"token_ids": [1, 2],
+            "sampling_params": {"max_tokens": 64, "routed_experts_prompt_start": 40}});
+        VllmPDRouter::start_decode_routed_experts_at_prefill_end(&prefill, &mut decode);
+        assert_eq!(decode["sampling_params"]["routed_experts_prompt_start"], 42);
+        assert_eq!(decode["sampling_params"]["max_tokens"], 64);
+
+        // No routed experts in the prefill response: the decode request is unchanged.
+        let mut plain = json!({"token_ids": [1, 2], "sampling_params": {"max_tokens": 64}});
+        VllmPDRouter::start_decode_routed_experts_at_prefill_end(
+            &json!({"choices": [{}]}),
+            &mut plain,
+        );
+        assert_eq!(
+            plain,
+            json!({"token_ids": [1, 2], "sampling_params": {"max_tokens": 64}})
+        );
+    }
 
     #[test]
     fn test_prefill_generate_patches_sampling_params() {
